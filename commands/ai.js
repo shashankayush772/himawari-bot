@@ -279,19 +279,25 @@ async function fetchAIResponse(channelId, username, message, userId) {
             });
         }
 
-        // Use non-reasoning chat models so max_tokens is never consumed by hidden thinking tokens
-        const modelsToTry = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+        // Use active Groq production models; gpt-oss needs low reasoning_effort + high max_tokens so thinking doesn't starve content
+        const modelsToTry = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
         let res = null;
         let replyText = null;
 
         for (const modelName of modelsToTry) {
             try {
-                res = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
+                const payload = {
                     model: modelName,
                     messages: groqMessages,
-                    max_tokens: 200,
+                    max_tokens: 1024,
                     temperature: 0.9
-                }, {
+                };
+                if (modelName.startsWith('openai/gpt-oss')) {
+                    payload.reasoning_effort = 'low';
+                    payload.include_reasoning = false;
+                }
+
+                res = await axios.post('https://api.groq.com/openai/v1/chat/completions', payload, {
                     headers: { 
                         'Content-Type': 'application/json',
                         'Authorization': `Bearer ${apiKey}`
