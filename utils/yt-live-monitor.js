@@ -1,11 +1,99 @@
 const axios = require('axios');
-const { EmbedBuilder } = require('discord.js');
 const { MongoClient } = require('mongodb');
 
 // ── MongoDB Connection ─────────────────────────────────────
 let db = null;
 let collection = null;
 let cachedData = null;
+
+// Cache checked non-live videos in memory so normal uploads aren't re-queried every cycle
+const checkedNonLive = new Map(); // videoId -> timestamp
+const NON_LIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+// Track quota-exhausted API keys temporarily to avoid spamming 403 errors
+const exhaustedKeys = new Map(); // apiKey -> retryAfterTimestamp
+const QUOTA_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
+let quotaWarningLoggedAt = 0;
+
+function getApiKeys() {
+    const raw = [
+        process.env.YOUTUBE_API_KEYS,
+        process.env.YOUTUBE_API_KEY,
+        process.env.YOUTUBE_API_KEY_2,
+        process.env.YOUTUBE_API_KEY_3,
+    ].filter(Boolean);
+
+    const keys = [];
+    for (const entry of raw) {
+        for (const part of entry.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed && !keys.includes(trimmed)) {
+                keys.push(trimmed);
+            }
+        }
+    }
+    return keys;
+}
+
+function getAvailableApiKey() {
+    const keys = getApiKeys();
+    const now = Date.now();
+    for (const key of keys) {
+        const retryAt = exhaustedKeys.get(key);
+        if (!retryAt || now >= retryAt) {
+            exhaustedKeys.delete(key);
+            return key;
+        }
+    }
+    return null;
+}
+
+function markKeyQuotaExhausted(key) {
+    exhaustedKeys.set(key, Date.now() + QUOTA_COOLDOWN_MS);
+}
+
+function isQuotaError(err) {
+    const status = err?.response?.status;
+    const reason = err?.response?.data?.error?.errors?.[0]?.reason;
+    const msg = err?.response?.data?.error?.message || '';
+    return status === 403 && (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded' || msg.toLowerCase().includes('quota'));
+}
+
+async function ytApiGet(url, params) {
+    const keys = getApiKeys();
+    if (keys.length === 0) return null;
+
+    let lastErr = null;
+    for (let attempt = 0; attempt < keys.length; attempt++) {
+        const key = getAvailableApiKey();
+        if (!key) {
+            const now = Date.now();
+            if (now - quotaWarningLoggedAt > QUOTA_COOLDOWN_MS) {
+                quotaWarningLoggedAt = now;
+                console.warn('  ⚠️ [YT-LIVE] All YouTube API keys hit daily quota. Pausing API checks for 30 minutes.');
+            }
+            return null;
+        }
+
+        try {
+            return await axios.get(url, {
+                params: { ...params, key },
+                timeout: 10000,
+            });
+        } catch (err) {
+            lastErr = err;
+            if (isQuotaError(err)) {
+                markKeyQuotaExhausted(key);
+                console.warn(`  ⚠️ [YT-LIVE] YouTube API key exhausted quota (key #${keys.indexOf(key) + 1}/${keys.length}), rotating...`);
+                continue;
+            }
+            throw err;
+        }
+    }
+
+    if (lastErr && !isQuotaError(lastErr)) throw lastErr;
+    return null;
+}
 
 async function connectMongo() {
     if (db) return; // Already connected
@@ -28,7 +116,7 @@ async function connectMongo() {
 // ── Load / Save ────────────────────────────────────────────
 async function loadDataAsync() {
     if (cachedData) return cachedData;
-    
+
     await connectMongo();
     if (collection) {
         try {
@@ -47,7 +135,7 @@ async function loadDataAsync() {
 
 async function saveDataAsync(data) {
     cachedData = data;
-    
+
     await connectMongo();
     if (collection) {
         try {
@@ -63,50 +151,75 @@ async function saveDataAsync(data) {
 }
 
 // Synchronous wrappers for backward compatibility (used by ytnotify.js command)
-// These work because the data is cached in memory after first async load
 function loadData() {
     if (cachedData) return cachedData;
-    // If not loaded yet, return empty (will be loaded async on first poll)
     return { guilds: {}, notified: [], pendingLives: {} };
 }
 
 function saveData(data) {
     cachedData = data;
-    // Fire-and-forget async save to MongoDB
     saveDataAsync(data).catch(err => console.error('  ⚠️ [YT-LIVE] Background save failed:', err.message));
 }
 
 // ── Extract Channel ID from URL ────────────────────────────
 async function resolveChannelId(input) {
-    const apiKey = process.env.YOUTUBE_API_KEY;
-    if (!apiKey) {
+    // 1. Direct channel ID or /channel/UC... URL costs 0 quota
+    const directMatch = input.match(/(?:youtube\.com\/channel\/|^)(UC[\w-]{22})(?:[/?]|$)/i);
+    if (directMatch) {
+        const channelId = directMatch[1];
+        const resp = await ytApiGet('https://www.googleapis.com/youtube/v3/channels', {
+            part: 'snippet',
+            id: channelId,
+        }).catch(() => null);
+        const name = resp?.data?.items?.[0]?.snippet?.title || channelId;
+        return { id: channelId, name };
+    }
+
+    if (getApiKeys().length === 0) {
         console.error('  ⚠️ [YT-LIVE] YOUTUBE_API_KEY is not set!');
         return null;
     }
 
     try {
-        let query = input;
-        // If it's a direct URL, extract the handle or channel ID to search
-        if (input.includes('youtube.com/')) {
-            const match = input.match(/(?:youtube\.com\/(?:@|c\/|channel\/))([^/?]+)/);
-            if (match) query = match[1];
+        let query = input.trim();
+        let handle = null;
+
+        if (query.includes('youtube.com/')) {
+            const handleMatch = query.match(/youtube\.com\/@([^/?]+)/);
+            if (handleMatch) {
+                handle = handleMatch[1];
+            } else {
+                const pathMatch = query.match(/youtube\.com\/(?:c\/|user\/)?([^/?]+)/);
+                if (pathMatch) query = pathMatch[1];
+            }
+        } else if (query.startsWith('@')) {
+            handle = query.slice(1);
         }
 
-        // Use YouTube API Search endpoint to find the channel
-        const resp = await axios.get(`https://www.googleapis.com/youtube/v3/search`, {
-            params: {
+        // 2. Try channels?forHandle (costs 1 unit instead of 100 for search)
+        if (handle) {
+            const handleResp = await ytApiGet('https://www.googleapis.com/youtube/v3/channels', {
                 part: 'snippet',
-                type: 'channel',
-                q: query,
-                key: apiKey
+                forHandle: handle,
+            });
+            if (handleResp?.data?.items?.length > 0) {
+                const ch = handleResp.data.items[0];
+                return { id: ch.id, name: ch.snippet.title };
             }
+        }
+
+        // 3. Fallback to search endpoint (100 units)
+        const resp = await ytApiGet('https://www.googleapis.com/youtube/v3/search', {
+            part: 'snippet',
+            type: 'channel',
+            q: handle || query,
         });
 
-        if (resp.data.items && resp.data.items.length > 0) {
+        if (resp?.data?.items?.length > 0) {
             const channel = resp.data.items[0];
-            return { 
-                id: channel.snippet.channelId, 
-                name: channel.snippet.channelTitle || channel.snippet.title 
+            return {
+                id: channel.snippet.channelId,
+                name: channel.snippet.channelTitle || channel.snippet.title,
             };
         }
     } catch (err) {
@@ -115,34 +228,72 @@ async function resolveChannelId(input) {
     return null;
 }
 
-// ── Fetch latest videos for a channel using API ──────────────
-async function fetchRSS(channelId) {
-    const apiKey = process.env.YOUTUBE_API_KEY;
-    if (!apiKey) return [];
+function decodeXmlEntities(str) {
+    return str
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'");
+}
 
+// ── Fetch latest videos via free YouTube RSS feed (0 quota) ─
+async function fetchRSS(channelId) {
+    try {
+        const resp = await axios.get(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, {
+            timeout: 8000,
+            headers: { 'User-Agent': 'HimawariBot/3.0 (https://discord.gg/UvQWCYrcAF)' },
+        });
+
+        const xml = typeof resp.data === 'string' ? resp.data : '';
+        const entries = [];
+        const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
+        let match;
+
+        while ((match = entryRegex.exec(xml)) !== null && entries.length < 5) {
+            const block = match[1];
+            const videoId = block.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1]?.trim();
+            const title = decodeXmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]?.trim() || 'Live Stream');
+            const published = block.match(/<published>([^<]+)<\/published>/)?.[1]?.trim() || null;
+            const authorName = decodeXmlEntities(block.match(/<author>\s*<name>([\s\S]*?)<\/name>/)?.[1]?.trim() || 'YouTube Channel');
+
+            if (videoId) {
+                entries.push({
+                    videoId,
+                    title,
+                    published,
+                    authorName,
+                    thumbnail: `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+                });
+            }
+        }
+
+        if (entries.length > 0) return entries;
+    } catch {
+        // Fallback to API playlistItems below if RSS temporarily fails
+    }
+
+    // Fallback: YouTube Data API playlistItems (costs 1 unit)
     try {
         const playlistId = channelId.replace(/^UC/, 'UU');
-        const resp = await axios.get(`https://www.googleapis.com/youtube/v3/playlistItems`, {
-            params: {
-                part: 'snippet',
-                playlistId: playlistId,
-                maxResults: 5,
-                key: apiKey
-            }
+        const resp = await ytApiGet('https://www.googleapis.com/youtube/v3/playlistItems', {
+            part: 'snippet',
+            playlistId,
+            maxResults: 5,
         });
 
         const entries = [];
-        if (resp.data.items) {
+        if (resp?.data?.items) {
             for (const item of resp.data.items) {
                 const snippet = item.snippet;
-                const videoId = snippet.resourceId.videoId;
+                const videoId = snippet.resourceId?.videoId;
                 if (videoId) {
                     entries.push({
-                        videoId: videoId,
+                        videoId,
                         title: snippet.title,
                         published: snippet.publishedAt,
                         authorName: snippet.channelTitle,
-                        thumbnail: snippet.thumbnails?.maxres?.url || snippet.thumbnails?.high?.url || `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`
+                        thumbnail: snippet.thumbnails?.maxres?.url || snippet.thumbnails?.high?.url || `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
                     });
                 }
             }
@@ -154,35 +305,37 @@ async function fetchRSS(channelId) {
     }
 }
 
-// ── Check if a video is currently LIVE ─────────────────────
-async function checkIfLive(videoId) {
-    const apiKey = process.env.YOUTUBE_API_KEY;
-    if (!apiKey) return { isLiveNow: false, isUpcoming: false, viewers: null };
+// ── Batch check up to 50 videos at once (1 quota unit total) ─
+async function checkIfLiveBatch(videoIds) {
+    const results = new Map();
+    if (!videoIds.length) return results;
 
-    try {
-        const resp = await axios.get(`https://www.googleapis.com/youtube/v3/videos`, {
-            params: {
+    for (let i = 0; i < videoIds.length; i += 50) {
+        const chunk = videoIds.slice(i, i + 50);
+        try {
+            const resp = await ytApiGet('https://www.googleapis.com/youtube/v3/videos', {
                 part: 'snippet,liveStreamingDetails',
-                id: videoId,
-                key: apiKey
-            }
-        });
+                id: chunk.join(','),
+            });
 
-        if (resp.data.items && resp.data.items.length > 0) {
-            const video = resp.data.items[0];
-            const isLive = video.snippet.liveBroadcastContent === 'live';
-            const isUpcoming = video.snippet.liveBroadcastContent === 'upcoming';
-            const viewers = video.liveStreamingDetails?.concurrentViewers 
-                ? parseInt(video.liveStreamingDetails.concurrentViewers) 
-                : null;
-                
-            return { isLiveNow: isLive, isUpcoming, viewers };
+            if (!resp?.data?.items) continue;
+
+            for (const video of resp.data.items) {
+                const broadcast = video.snippet?.liveBroadcastContent;
+                const isLiveNow = broadcast === 'live';
+                const isUpcoming = broadcast === 'upcoming';
+                const viewers = video.liveStreamingDetails?.concurrentViewers
+                    ? parseInt(video.liveStreamingDetails.concurrentViewers, 10)
+                    : null;
+
+                results.set(video.id, { isLiveNow, isUpcoming, viewers });
+            }
+        } catch (err) {
+            console.error(`  ⚠️ [YT-LIVE] Batch live check failed:`, err.response?.data || err.message);
         }
-        return { isLiveNow: false, isUpcoming: false, viewers: null };
-    } catch (err) {
-        console.error(`  ⚠️ [YT-LIVE] API Live check failed for ${videoId}:`, err.response?.data || err.message);
-        return { isLiveNow: false, isUpcoming: false, viewers: null };
     }
+
+    return results;
 }
 
 // ── Send notification embed ────────────────────────────────
@@ -193,35 +346,26 @@ async function sendLiveNotification(client, discordChannelId, entry, mentionRole
 
         const streamUrl = `https://www.youtube.com/watch?v=${entry.videoId}`;
 
-        // Build the message content
         let messageText;
         if (customMessage) {
-            // Use custom message — replace {link} with the actual URL
             messageText = customMessage.replace(/\{link\}/gi, streamUrl);
-            // If user didn't include {link}, append it at the end
             if (!messageText.includes(streamUrl)) {
                 messageText += `\n${streamUrl}`;
             }
         } else {
-            // Use random cute messages as default
             const cuteMessages = [
                 `OMG! 🎀 **${entry.authorName}** is live right now! Come watch! ✨\n${streamUrl}`,
                 `Popcorn time! 🍿 **${entry.authorName}** just started streaming! 💖\n${streamUrl}`,
                 `Hurry up! 🏃‍♀️ **${entry.authorName}** is LIVE! Don't miss it! 🎮\n${streamUrl}`,
                 `A wild livestream appeared! 🌟 Catch **${entry.authorName}** live right now! 🎉\n${streamUrl}`,
-                `Grab your snacks! 🍪 **${entry.authorName}** is officially LIVE! 🎈\n${streamUrl}`
+                `Grab your snacks! 🍪 **${entry.authorName}** is officially LIVE! 🎈\n${streamUrl}`,
             ];
             messageText = cuteMessages[Math.floor(Math.random() * cuteMessages.length)];
         }
 
-        // Discord @everyone role ID is the same as the guild ID. We must use literal "@everyone" to ping it.
         let mention = '';
         if (mentionRole) {
-            if (mentionRole === channel.guild.id) {
-                mention = '@everyone';
-            } else {
-                mention = `<@&${mentionRole}>`;
-            }
+            mention = mentionRole === channel.guild.id ? '@everyone' : `<@&${mentionRole}>`;
         }
 
         const finalContent = mention ? `${mention}\n${messageText}` : messageText;
@@ -236,86 +380,124 @@ async function sendLiveNotification(client, discordChannelId, entry, mentionRole
 async function pollYouTubeLive(client) {
     const data = await loadDataAsync();
     let changed = false;
+    const now = Date.now();
 
-    // Keep notified list manageable (max 500 entries)
+    // Prune expired non-live cache entries
+    for (const [videoId, expiresAt] of checkedNonLive.entries()) {
+        if (now >= expiresAt) checkedNonLive.delete(videoId);
+    }
+
+    // Keep notified list manageable
     if (data.notified.length > 500) {
         data.notified = data.notified.slice(-200);
         changed = true;
+    }
+
+    // Collect all candidate video IDs across all tracked channels (using free RSS)
+    const candidateChecks = []; // { guildId, guildConfig, track, entry, notifKey }
+    const videoIdsToQuery = new Set();
+
+    // Deduplicate RSS fetches per unique YouTube channelId
+    const uniqueChannelIds = new Set();
+    for (const guildConfig of Object.values(data.guilds)) {
+        for (const track of guildConfig.tracks || []) {
+            uniqueChannelIds.add(track.channelId);
+        }
+    }
+
+    const rssByChannel = new Map();
+    for (const channelId of uniqueChannelIds) {
+        rssByChannel.set(channelId, await fetchRSS(channelId));
     }
 
     for (const [guildId, guildConfig] of Object.entries(data.guilds)) {
         if (!guildConfig.tracks || guildConfig.tracks.length === 0) continue;
 
         for (const track of guildConfig.tracks) {
-            try {
-                const entries = await fetchRSS(track.channelId);
-                if (entries.length === 0) continue;
+            const entries = rssByChannel.get(track.channelId) || [];
+            for (const entry of entries.slice(0, 5)) {
+                const notifKey = `${guildId}:${entry.videoId}`;
+                if (data.notified.includes(notifKey)) continue;
+                if (data.pendingLives?.[notifKey]) continue; // Will be checked via pendingLives below
 
-                // Check the latest 5 entries for new live streams
-                for (const entry of entries.slice(0, 5)) {
-                    const notifKey = `${guildId}:${entry.videoId}`;
+                // Skip videos already verified as regular non-live uploads
+                const nonLiveUntil = checkedNonLive.get(entry.videoId);
+                if (nonLiveUntil && now < nonLiveUntil) continue;
 
-                    // Already notified
-                    if (data.notified.includes(notifKey)) continue;
-
-                    // Check if this video is live
-                    const { isLiveNow, isUpcoming } = await checkIfLive(entry.videoId);
-
-                    if (isLiveNow) {
-                        // It's live! Send notification
-                        await sendLiveNotification(client, track.discordChannelId, entry, track.mentionRole, guildConfig.customMessage);
-                        data.notified.push(notifKey);
-                        changed = true;
-                        // SAVE IMMEDIATELY to prevent duplicate spam if bot crashes!
-                        await saveDataAsync(data);
-                    } else if (isUpcoming) {
-                        // Scheduled but not live yet — store as pending
-                        if (!data.pendingLives[notifKey]) {
-                            data.pendingLives[notifKey] = {
-                                videoId: entry.videoId,
-                                channelId: track.channelId,
-                                discordChannelId: track.discordChannelId,
-                                mentionRole: track.mentionRole,
-                                title: entry.title,
-                                authorName: entry.authorName,
-                                thumbnail: entry.thumbnail,
-                            };
-                            changed = true;
-                            console.log(`  ⏳ [YT-LIVE] Scheduled live detected: "${entry.title}" — waiting for it to start`);
-                        }
-                    }
-
-                    // Small delay between video checks to avoid rate limits
-                    await new Promise(r => setTimeout(r, 1500));
-                }
-            } catch (err) {
-                console.error(`  ⚠️ [YT-LIVE] Error polling ${track.channelId}:`, err.message);
+                candidateChecks.push({ guildId, guildConfig, track, entry, notifKey });
+                videoIdsToQuery.add(entry.videoId);
             }
         }
     }
 
-    // Check pending lives (scheduled streams that haven't started yet)
+    // Also include pending scheduled streams
     for (const [notifKey, pending] of Object.entries(data.pendingLives || {})) {
         if (data.notified.includes(notifKey)) {
             delete data.pendingLives[notifKey];
             changed = true;
             continue;
         }
+        videoIdsToQuery.add(pending.videoId);
+    }
 
-        try {
-            const { isLiveNow } = await checkIfLive(pending.videoId);
-            if (isLiveNow) {
-                // Find the guild config for this pending notification to get customMessage
-                const pendingGuildId = notifKey.split(':')[0];
-                const pendingGuildConfig = data.guilds[pendingGuildId];
-                await sendLiveNotification(client, pending.discordChannelId, pending, pending.mentionRole, pendingGuildConfig?.customMessage);
-                data.notified.push(notifKey);
-                delete data.pendingLives[notifKey];
+    // Nothing new to check -> 0 API quota used!
+    if (videoIdsToQuery.size === 0) {
+        if (changed) await saveDataAsync(data);
+        return;
+    }
+
+    // Single batched API call (or 1 per 50 videos)
+    const statusMap = await checkIfLiveBatch([...videoIdsToQuery]);
+
+    // Process new candidates
+    for (const { guildConfig, track, entry, notifKey } of candidateChecks) {
+        const status = statusMap.get(entry.videoId);
+        if (!status) continue; // API paused/failed; retry next cycle
+
+        if (status.isLiveNow) {
+            await sendLiveNotification(client, track.discordChannelId, entry, track.mentionRole, guildConfig.customMessage);
+            data.notified.push(notifKey);
+            changed = true;
+            await saveDataAsync(data);
+        } else if (status.isUpcoming) {
+            if (!data.pendingLives[notifKey]) {
+                data.pendingLives[notifKey] = {
+                    videoId: entry.videoId,
+                    channelId: track.channelId,
+                    discordChannelId: track.discordChannelId,
+                    mentionRole: track.mentionRole,
+                    title: entry.title,
+                    authorName: entry.authorName,
+                    thumbnail: entry.thumbnail,
+                };
                 changed = true;
-                await saveDataAsync(data); // SAVE IMMEDIATELY!
+                console.log(`  ⏳ [YT-LIVE] Scheduled live detected: "${entry.title}" — waiting for it to start`);
             }
-            await new Promise(r => setTimeout(r, 1500));
-        } catch {}
+        } else {
+            // Regular uploaded video or ended stream — cache so we don't re-query it every cycle
+            checkedNonLive.set(entry.videoId, now + NON_LIVE_CACHE_TTL_MS);
+        }
+    }
+
+    // Process pending scheduled streams
+    for (const [notifKey, pending] of Object.entries(data.pendingLives || {})) {
+        const status = statusMap.get(pending.videoId);
+        if (!status) continue;
+
+        if (status.isLiveNow) {
+            const pendingGuildId = notifKey.split(':')[0];
+            const pendingGuildConfig = data.guilds[pendingGuildId];
+            await sendLiveNotification(client, pending.discordChannelId, pending, pending.mentionRole, pendingGuildConfig?.customMessage);
+            data.notified.push(notifKey);
+            delete data.pendingLives[notifKey];
+            changed = true;
+            await saveDataAsync(data);
+        } else if (!status.isUpcoming) {
+            // Stream ended or was cancelled without going live
+            delete data.pendingLives[notifKey];
+            checkedNonLive.set(pending.videoId, now + NON_LIVE_CACHE_TTL_MS);
+            changed = true;
+        }
     }
 
     if (changed) await saveDataAsync(data);
@@ -323,14 +505,11 @@ async function pollYouTubeLive(client) {
 
 // ── Start the monitor ──────────────────────────────────────
 async function startYouTubeLiveMonitor(client) {
-    // Pre-load data from MongoDB on startup
     await loadDataAsync();
-    console.log('  📺 [YT-LIVE] Monitor started (polling every 2 minutes)');
+    const keyCount = getApiKeys().length;
+    console.log(`  📺 [YT-LIVE] Monitor started (RSS + batched checks every 2 minutes • ${keyCount} API key${keyCount === 1 ? '' : 's'} loaded)`);
 
-    // Initial poll after 30 seconds (let bot finish starting)
     setTimeout(() => pollYouTubeLive(client), 30_000);
-
-    // Poll every 2 minutes (120,000 ms)
     setInterval(() => pollYouTubeLive(client), 120_000);
 }
 

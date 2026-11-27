@@ -1,4 +1,5 @@
-const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
+const { SlashCommandBuilder } = require('discord.js');
+const { executeGifCommand } = require('../utils/gif-fetcher');
 
 const messages = [
     '{user} gives {target} a sweet kiss! 💋✨',
@@ -20,27 +21,11 @@ module.exports = {
         ),
 
     async execute(interaction) {
-        const user = interaction.options.getUser('user');
-        const msg = messages[Math.floor(Math.random() * messages.length)]
-            .replace('{user}', `**${interaction.user.username}**`)
-            .replace('{target}', `**${user.username}**`);
-
-        try {
-            const res = await fetch('https://nekos.best/api/v2/kiss');
-            const data = await res.json();
-            const gifUrl = data.results[0].url;
-            const animeName = data.results[0].anime_name;
-
-            const embed = new EmbedBuilder()
-                .setDescription(msg)
-                .setImage(gifUrl)
-                .setColor(0xFF1493)
-                .setFooter({ text: `Anime: ${animeName}` })
-                .setTimestamp();
-
-            await interaction.reply({ embeds: [embed] });
-        } catch {
-            await interaction.reply({ content: '❌ Could not fetch a kiss GIF. Try again later!', ephemeral: true });
-        }
+        await executeGifCommand(interaction, {
+            action: 'kiss',
+            messages,
+            color: 0xFF1493,
+            hasTarget: true,
+        });
     },
 };

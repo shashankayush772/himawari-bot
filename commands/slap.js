@@ -1,4 +1,5 @@
-const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
+const { SlashCommandBuilder } = require('discord.js');
+const { executeGifCommand } = require('../utils/gif-fetcher');
 
 const messages = [
     '{user} slaps {target} across the face! 💢',
@@ -20,23 +21,11 @@ module.exports = {
         ),
 
     async execute(interaction) {
-        const user = interaction.options.getUser('user');
-        const msg = messages[Math.floor(Math.random() * messages.length)]
-            .replace('{user}', `**${interaction.user.username}**`)
-            .replace('{target}', `**${user.username}**`);
-
-        try {
-            const res = await fetch('https://nekos.best/api/v2/slap');
-            const data = await res.json();
-            const embed = new EmbedBuilder()
-                .setDescription(msg)
-                .setImage(data.results[0].url)
-                .setColor(0xFF4500)
-                .setFooter({ text: `Anime: ${data.results[0].anime_name}` })
-                .setTimestamp();
-            await interaction.reply({ embeds: [embed] });
-        } catch {
-            await interaction.reply({ content: '❌ Could not fetch a slap GIF. Try again later!', ephemeral: true });
-        }
+        await executeGifCommand(interaction, {
+            action: 'slap',
+            messages,
+            color: 0xFF4500,
+            hasTarget: true,
+        });
     },
 };

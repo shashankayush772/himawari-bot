@@ -1,4 +1,5 @@
-const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
+const { SlashCommandBuilder } = require('discord.js');
+const { executeGifCommand } = require('../utils/gif-fetcher');
 
 const messages = [
     '**{user}** is smiling brightly! 😊✨',
@@ -17,21 +18,11 @@ module.exports = {
         .setDescription('😊 Show a happy smile!'),
 
     async execute(interaction) {
-        const msg = messages[Math.floor(Math.random() * messages.length)]
-            .replace('{user}', interaction.user.username);
-
-        try {
-            const res = await fetch('https://nekos.best/api/v2/smile');
-            const data = await res.json();
-            const embed = new EmbedBuilder()
-                .setDescription(msg)
-                .setImage(data.results[0].url)
-                .setColor(0xFFD700)
-                .setFooter({ text: `Anime: ${data.results[0].anime_name}` })
-                .setTimestamp();
-            await interaction.reply({ embeds: [embed] });
-        } catch {
-            await interaction.reply({ content: '❌ Could not fetch a smile GIF. Try again later!', ephemeral: true });
-        }
+        await executeGifCommand(interaction, {
+            action: 'smile',
+            messages,
+            color: 0xFFD700,
+            hasTarget: false,
+        });
     },
 };

@@ -13,8 +13,15 @@ module.exports = {
         const location = interaction.options.getString('location');
         await interaction.deferReply();
 
-        weather.find({ search: location, degreeType: 'C' }, async (error, result) => {
-            if (error || !result || result.length === 0) {
+        try {
+            const result = await new Promise((resolve, reject) => {
+                weather.find({ search: location, degreeType: 'C' }, (error, res) => {
+                    if (error) return reject(error);
+                    resolve(res);
+                });
+            });
+
+            if (!result || result.length === 0) {
                 return interaction.editReply('❌ Invalid location or weather data unavailable.');
             }
 
@@ -36,6 +43,8 @@ module.exports = {
                 .setTimestamp();
 
             await interaction.editReply({ embeds: [embed] });
-        });
+        } catch {
+            await interaction.editReply('❌ Invalid location or weather data unavailable.').catch(() => {});
+        }
     },
 };

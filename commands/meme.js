@@ -1,4 +1,5 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
+const { USER_AGENT } = require('../utils/gif-fetcher');
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -9,9 +10,13 @@ module.exports = {
         await interaction.deferReply();
 
         try {
-            const res = await fetch('https://www.reddit.com/r/dankmemes.json?sort=top&t=week');
+            const res = await fetch('https://www.reddit.com/r/dankmemes.json?sort=top&t=week', {
+                headers: { 'User-Agent': USER_AGENT, 'Accept': 'application/json' },
+                signal: AbortSignal.timeout(5000),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const json = await res.json();
-            const posts = json.data.children.filter(p => p.data.post_hint === 'image');
+            const posts = (json?.data?.children || []).filter(p => p.data.post_hint === 'image');
 
             if (!posts.length) {
                 return interaction.editReply('❌ No memes found right now. Try again later!');

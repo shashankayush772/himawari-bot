@@ -4,7 +4,7 @@ dns.setDefaultResultOrder('ipv4first'); // Required on Render Linux — prevents
 
 // Network test removed to let discord.js handle rate limits natively
 
-const { Client, GatewayIntentBits, Collection, Events, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, Collection, Events, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits } = require('discord.js');
 const { MessageAdapter } = require('./utils/message-adapter');
 const { startYouTubeLiveMonitor } = require('./utils/yt-live-monitor');
 const { getHoneypotChannel, incrementStats, getStats, updateGlobalServerCount } = require('./utils/honeypot-db');
@@ -31,7 +31,7 @@ const client = new Client({
         GatewayIntentBits.DirectMessages,
         GatewayIntentBits.MessageContent,
     ],
-    partials: ['Channel'],
+    partials: [Partials.Channel, Partials.Message],
     rest: {
         timeout: 30_000,  // 30s timeout (default 15s) — Render Singapore has high latency to Discord US-East
         retries: 5,       // 5 retries (default 3)
@@ -311,20 +311,20 @@ client.on(Events.MessageCreate, async (message) => {
 client.snipes = new Map();
 
 client.on(Events.MessageDelete, (message) => {
-    if (!message.guild || message.author?.bot) return;
+    if (!message.guild || !message.author || message.author.bot) return;
 
-    client.snipes.set(message.channelId, {
+    const entry = {
         content: message.content,
         author: message.author,
         attachmentURL: message.attachments.first()?.url || null,
         channelName: message.channel.name,
         deletedAt: new Date(),
-    });
+    };
+    client.snipes.set(message.channelId, entry);
 
-    // Auto-clear after 5 minutes
+    // Auto-clear after 5 minutes if still the same snipe entry
     setTimeout(() => {
-        const cached = client.snipes.get(message.channelId);
-        if (cached && cached.deletedAt.getTime() === new Date().getTime() - 300_000) {
+        if (client.snipes.get(message.channelId) === entry) {
             client.snipes.delete(message.channelId);
         }
     }, 300_000);

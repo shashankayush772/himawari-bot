@@ -7,13 +7,28 @@ class OptionsAdapter {
     constructor(args, message, commandData) {
         this._parsed = {};
         this._data = [];
+        this._subcommand = null;
         this._message = message;
 
         if (!commandData) return;
 
         // Get option definitions from SlashCommandBuilder
-        const optionDefs = commandData.toJSON().options || [];
+        let optionDefs = commandData.toJSON().options || [];
         const remainingArgs = [...args];
+
+        // Handle subcommands (type === 1) if defined
+        const subcommands = optionDefs.filter(o => o.type === 1);
+        if (subcommands.length > 0) {
+            const subInput = remainingArgs[0]?.toLowerCase();
+            const matchedSub = subcommands.find(s => s.name === subInput);
+            if (matchedSub) {
+                this._subcommand = matchedSub.name;
+                remainingArgs.shift();
+                optionDefs = matchedSub.options || [];
+            } else {
+                optionDefs = [];
+            }
+        }
 
         for (let i = 0; i < optionDefs.length; i++) {
             const opt = optionDefs[i];
@@ -71,8 +86,8 @@ class OptionsAdapter {
 
                 case 3: { // STRING
                     let value;
-                    if (isLast || optionDefs.filter(o => o.type === 3).length === 1) {
-                        // Last option or only string option: join ALL remaining args
+                    if (isLast) {
+                        // Last option: join ALL remaining args (e.g. reason, message, search query)
                         value = remainingArgs.join(' ');
                         remainingArgs.length = 0;
                     } else {
@@ -158,8 +173,9 @@ class OptionsAdapter {
         return this._parsed[name]?.type === 'boolean' ? this._parsed[name].value : null;
     }
 
-    getSubcommand() {
-        return null;
+    getSubcommand(required = true) {
+        if (required && !this._subcommand) return null;
+        return this._subcommand;
     }
 
     getAttachment(name) {

@@ -215,8 +215,8 @@ async function processQueue(channelId) {
         } catch (err) {
             resolve(null);
         }
-        // Wait 4.1 seconds between API calls to strictly respect Google's 15 Requests Per Minute limit
-        await new Promise(r => setTimeout(r, 4100));
+        // Brief 500ms pacing between queued messages for the same channel
+        await new Promise(r => setTimeout(r, 500));
     }
     queue.isProcessing = false;
 }
@@ -248,7 +248,7 @@ async function fetchAIResponse(channelId, username, message, userId) {
     // Keep only last N messages (ensure it starts with 'user' role)
     if (history.length > MAX_HISTORY) {
         let spliceIndex = history.length - MAX_HISTORY;
-        if (history[spliceIndex].role === 'model') {
+        if (history[spliceIndex]?.role === 'model') {
             spliceIndex += 1;
         }
         history.splice(0, spliceIndex);
@@ -279,17 +279,18 @@ async function fetchAIResponse(channelId, username, message, userId) {
             });
         }
 
-        // Updated Aug 2026: old llama/gemma models were deprecated. Using new active models.
-        const modelsToTry = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
+        // Use non-reasoning chat models so max_tokens is never consumed by hidden thinking tokens
+        const modelsToTry = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
         let res = null;
+        let replyText = null;
 
         for (const modelName of modelsToTry) {
             try {
                 res = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
                     model: modelName,
                     messages: groqMessages,
-                    max_tokens: 150,
-                    temperature: 0.95
+                    max_tokens: 200,
+                    temperature: 0.9
                 }, {
                     headers: { 
                         'Content-Type': 'application/json',
@@ -301,7 +302,15 @@ async function fetchAIResponse(channelId, username, message, userId) {
 
                 console.log(`  🔍 [AI] Groq ${modelName} responded with status: ${res.status}`);
 
-                if (res.status === 200) break;
+                if (res.status === 200) {
+                    const candidate = res.data?.choices?.[0]?.message?.content?.trim();
+                    if (candidate) {
+                        replyText = candidate;
+                        break;
+                    }
+                    console.warn(`  ⚠️ [AI] Groq ${modelName} returned empty content:`, JSON.stringify(res.data));
+                    continue;
+                }
                 
                 // Log the FULL error
                 console.error(`  ❌ [AI] Groq ${modelName} error:`, JSON.stringify(res.data));
@@ -322,21 +331,13 @@ async function fetchAIResponse(channelId, username, message, userId) {
             }
         }
 
-        if (!res || res.status !== 200) {
-            console.error(`  ❌ [AI] All Groq models failed!`);
+        if (!replyText) {
+            console.error(`  ❌ [AI] All Groq models failed or returned empty content!`);
             history.pop();
             return null;
         }
 
-        let reply = res.data?.choices?.[0]?.message?.content;
-
-        if (!reply) {
-            console.error(`  ❌ [AI] Groq returned empty response.`);
-            history.pop();
-            return "*(I tried to reply, but my brain glitched!)* 😵";
-        }
-
-        reply = reply.trim().replace(/^"|"$/g, '').trim();
+        let reply = replyText.replace(/^Himawari:\s*/i, '').replace(/^"|"$/g, '').trim();
 
         history.push({ role: 'model', parts: [{ text: reply }] });
         if (history.length > MAX_HISTORY) {
