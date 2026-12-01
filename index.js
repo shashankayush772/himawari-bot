@@ -368,11 +368,17 @@ client.once(Events.ClientReady, (c) => {
     // Start YouTube Live stream monitor
     startYouTubeLiveMonitor(c);
 
-    // Rotating Status
+    // Rotating Status (with 24h birthday override)
     const { ActivityType } = require('discord.js');
+    const BIRTHDAY_STATUS_UNTIL = Date.parse('2026-12-02T19:00:00Z'); // 24h from 2026-12-02 00:30 IST
     let statusIndex = 0;
-    
-    setInterval(() => {
+
+    const updateStatus = () => {
+        if (Date.now() < BIRTHDAY_STATUS_UNTIL) {
+            c.user.setActivity('Happy birthday Tushar cutiee', { type: ActivityType.Custom });
+            return;
+        }
+
         const statuses = [
             { text: '💬 Use /ai to chat with me!', type: ActivityType.Playing },
             { text: '🤖 Verified by Discord!', type: ActivityType.Playing },
@@ -384,7 +390,10 @@ client.once(Events.ClientReady, (c) => {
         c.user.setActivity(status.text, { type: status.type });
 
         statusIndex = (statusIndex + 1) % statuses.length;
-    }, 15000); // 15 seconds
+    };
+
+    updateStatus();
+    setInterval(updateStatus, 15000); // 15 seconds
 });
 
 // ── Global Error Handling ────────────────────────────────
