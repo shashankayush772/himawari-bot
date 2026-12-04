@@ -3,6 +3,19 @@
  * Wraps a Discord.js Message to mimic a ChatInputCommandInteraction.
  */
 
+const { MessageFlags } = require('discord.js');
+
+function stripEphemeralFlag(options) {
+    if (typeof options === 'string') return { content: options };
+    const clean = { ...options };
+    delete clean.ephemeral;
+    if (typeof clean.flags === 'number' && MessageFlags?.Ephemeral) {
+        clean.flags &= ~MessageFlags.Ephemeral;
+        if (clean.flags === 0) delete clean.flags;
+    }
+    return clean;
+}
+
 class OptionsAdapter {
     constructor(args, message, commandData) {
         this._parsed = {};
@@ -36,17 +49,23 @@ class OptionsAdapter {
 
             switch (opt.type) {
                 case 6: { // USER
-                    // Look for a mention or raw user ID
+                    // Look for a mention, raw user ID, or 'me'/'self'
                     let userId = null;
                     for (let j = 0; j < remainingArgs.length; j++) {
-                        const mentionMatch = remainingArgs[j].match(/^<@!?(\d+)>$/);
+                        const token = remainingArgs[j];
+                        const mentionMatch = token.match(/^<@!?(\d+)>$/);
                         if (mentionMatch) {
                             userId = mentionMatch[1];
                             remainingArgs.splice(j, 1);
                             break;
                         }
-                        if (/^\d{17,20}$/.test(remainingArgs[j])) {
-                            userId = remainingArgs[j];
+                        if (/^\d{17,20}$/.test(token)) {
+                            userId = token;
+                            remainingArgs.splice(j, 1);
+                            break;
+                        }
+                        if (token.toLowerCase() === 'me' || token.toLowerCase() === 'self') {
+                            userId = this._message.author?.id || null;
                             remainingArgs.splice(j, 1);
                             break;
                         }
@@ -189,9 +208,11 @@ class OptionsAdapter {
 
 
 class MessageAdapter {
-    constructor(message, commandName, args, commandData) {
+    constructor(message, commandName, args, commandData, meta = {}) {
         this.message = message;
         this.commandName = commandName;
+        this.rawArgs = args;
+        this.trigger = meta.trigger || 'prefix';
 
         // Mirror interaction properties
         this.user = message.author;
@@ -217,17 +238,13 @@ class MessageAdapter {
     }
 
     async reply(options) {
-        if (typeof options === 'string') options = { content: options };
-
-        // Remove ephemeral (can't do ephemeral with prefix)
-        delete options.ephemeral;
-
-        const sent = await this.message.reply(options);
+        const clean = stripEphemeralFlag(options);
+        const sent = await this.message.reply(clean);
         this.replied = true;
         this._lastReply = sent;
 
         // If fetchReply was set, return the sent message (like interaction.reply does)
-        if (options.fetchReply) return sent;
+        if (options?.fetchReply) return sent;
         return sent;
     }
 
@@ -238,27 +255,27 @@ class MessageAdapter {
     }
 
     async editReply(options) {
-        if (typeof options === 'string') options = { content: options, embeds: [] };
-        delete options.ephemeral;
+        const clean = typeof options === 'string'
+            ? { content: options, embeds: [] }
+            : stripEphemeralFlag(options);
 
         const target = this._deferMessage || this._lastReply;
         if (target) {
-            return target.edit(options);
+            return target.edit(clean);
         }
         // Fallback: just reply
-        return this.message.reply(options);
+        return this.message.reply(clean);
     }
 
     async followUp(options) {
-        if (typeof options === 'string') options = { content: options };
-        delete options.ephemeral;
-        return this.message.reply(options);
+        const clean = stripEphemeralFlag(options);
+        return this.message.reply(clean);
     }
 
     async deleteReply() {
         const target = this._deferMessage || this._lastReply;
         if (target) {
-            try { await target.delete(); } catch {}
+            try { await target.delete(); } catch { }
         }
     }
 

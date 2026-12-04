@@ -8,6 +8,9 @@ const { Client, GatewayIntentBits, Partials, Collection, Events, EmbedBuilder, A
 const { MessageAdapter } = require('./utils/message-adapter');
 const { startYouTubeLiveMonitor } = require('./utils/yt-live-monitor');
 const { getHoneypotChannel, incrementStats, getStats, updateGlobalServerCount } = require('./utils/honeypot-db');
+const { initOwners } = require('./utils/owner');
+const { initNoPrefix } = require('./utils/noprefix-db');
+const { matchAuthorizedCommand } = require('./utils/command-router');
 // Removed static require of ai.js to prevent state desync during hot-reloads
 const fs = require('node:fs');
 const path = require('node:path');
@@ -53,6 +56,7 @@ client.rest.on('invalidRequestWarning', (info) => {
 
 // ── Load Commands ──────────────────────────────────────────
 client.commands = new Collection();
+client.aliases = new Collection();
 
 const commandsPath = path.join(__dirname, 'commands');
 const commandFiles = fs.readdirSync(commandsPath).filter(f => f.endsWith('.js'));
@@ -65,6 +69,18 @@ for (const file of commandFiles) {
         console.log(`  ✅ Loaded: /${command.data.name}`);
     } else {
         console.log(`  ⚠️  Skipped ${file}: missing "data" or "execute".`);
+    }
+}
+
+// Register aliases after all primary commands are loaded so aliases never overwrite primary commands
+for (const command of client.commands.values()) {
+    if (Array.isArray(command.aliases)) {
+        for (const alias of command.aliases) {
+            const key = alias.toLowerCase();
+            if (!client.commands.has(key) && !client.aliases.has(key)) {
+                client.aliases.set(key, command);
+            }
+        }
     }
 }
 
@@ -210,6 +226,58 @@ client.on(Events.MessageCreate, async (message) => {
 
     const prefix = getPrefix(message.guildId);
 
+    // ── Prefix / Mention / No-Prefix Command Routing ──
+    const matched = matchAuthorizedCommand(message, { prefix });
+    if (matched) {
+        const { command, commandName, args, trigger } = matched;
+        const adapter = new MessageAdapter(message, commandName, args, command.data, { trigger });
+
+        try {
+            await command.execute(adapter);
+
+            // ── Command Usage Logger (prefix / mention / noprefix) ──
+            const logChannelId = process.env.LOG_CHANNEL_ID;
+            if (logChannelId) {
+                try {
+                    const logChannel = await client.channels.fetch(logChannelId).catch(() => null);
+                    if (logChannel) {
+                        const argStr = adapter.options.data.map(o => `\`${o.name}:\` ${o.value}`).join('\n') || 'None';
+                        const titlePrefix = trigger === 'mention'
+                            ? `@${client.user.username} `
+                            : trigger === 'noprefix'
+                                ? ''
+                                : prefix;
+                        const modeLabel = trigger === 'mention'
+                            ? 'Mention Command'
+                            : trigger === 'noprefix'
+                                ? 'No-Prefix Command'
+                                : 'Prefix Command';
+
+                        const logEmbed = new EmbedBuilder()
+                            .setColor(0xEB459E)
+                            .setAuthor({ name: message.author.tag, iconURL: message.author.displayAvatarURL({ dynamic: true }) })
+                            .setTitle(`🔧 ${titlePrefix}${commandName}`)
+                            .addFields(
+                                { name: '👤 User', value: `<@${message.author.id}>`, inline: true },
+                                { name: '📁 Server', value: message.guild?.name || 'DM', inline: true },
+                                { name: '💬 Channel', value: `<#${message.channelId}>`, inline: true },
+                                { name: '📝 Options', value: argStr }
+                            )
+                            .setFooter({ text: `User ID: ${message.author.id} • ${modeLabel}` })
+                            .setTimestamp();
+                        logChannel.send({ embeds: [logEmbed] }).catch(() => {});
+                    }
+                } catch {}
+            }
+        } catch (error) {
+            const label = trigger === 'prefix' ? `${prefix}${commandName}` : commandName;
+            console.error(`Error in ${label}:`, error);
+            require('fs').appendFileSync('cmd_error.log', `[${new Date().toISOString()}] Error in ${label}:\n${error.stack}\n\n`);
+            message.reply('❌ An error occurred while executing this command.').catch(() => {});
+        }
+        return;
+    }
+
     // ── AI Chatbot Logic ──
     const aiCmd = client.commands.get('ai');
     if (aiCmd && aiCmd.isAIEnabled(message.channelId)) {
@@ -229,51 +297,8 @@ client.on(Events.MessageCreate, async (message) => {
             } catch (err) {
                 console.error('  ❌ [AI] Failed to reply:', err.message);
             }
-            return; // Don't process AI messages as prefix commands
+            return;
         }
-    }
-
-    if (!message.content.startsWith(prefix)) return;
-
-    const args = message.content.slice(prefix.length).trim().split(/\s+/);
-    const commandName = args.shift().toLowerCase();
-
-    const command = message.client.commands.get(commandName);
-    if (!command) return; // Not a valid command, silently ignore
-
-    // Create adapter that makes the message look like a slash interaction
-    const adapter = new MessageAdapter(message, commandName, args, command.data);
-
-    try {
-        await command.execute(adapter);
-
-        // ── Command Usage Logger (prefix) ──
-        const logChannelId = process.env.LOG_CHANNEL_ID;
-        if (logChannelId) {
-            try {
-                const logChannel = await client.channels.fetch(logChannelId).catch(() => null);
-                if (logChannel) {
-                    const argStr = adapter.options.data.map(o => `\`${o.name}:\` ${o.value}`).join('\n') || 'None';
-                    const logEmbed = new EmbedBuilder()
-                        .setColor(0xEB459E)
-                        .setAuthor({ name: message.author.tag, iconURL: message.author.displayAvatarURL({ dynamic: true }) })
-                        .setTitle(`🔧 ${prefix}${commandName}`)
-                        .addFields(
-                            { name: '👤 User', value: `<@${message.author.id}>`, inline: true },
-                            { name: '📁 Server', value: message.guild?.name || 'DM', inline: true },
-                            { name: '💬 Channel', value: `<#${message.channelId}>`, inline: true },
-                            { name: '📝 Options', value: argStr }
-                        )
-                        .setFooter({ text: `User ID: ${message.author.id} • Prefix Command` })
-                        .setTimestamp();
-                    logChannel.send({ embeds: [logEmbed] }).catch(() => {});
-                }
-            } catch {}
-        }
-    } catch (error) {
-        console.error(`Error in ${prefix}${commandName}:`, error);
-        require('fs').appendFileSync('cmd_error.log', `[${new Date().toISOString()}] Error in ${prefix}${commandName}:\n${error.stack}\n\n`);
-        message.reply('❌ An error occurred while executing this command.').catch(() => {});
     }
 });
 
@@ -356,14 +381,16 @@ client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
 });
 
 // ── Ready ──────────────────────────────────────────────────
-client.once(Events.ClientReady, (c) => {
+client.once(Events.ClientReady, async (c) => {
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     console.log(`  🤖 Bot: ${c.user.tag}`);
     console.log(`  📡 Servers: ${c.guilds.cache.size}`);
     console.log(`  📝 Commands: ${c.commands.size}`);
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 
-
+    // Detect Discord Application Owner / Team + load No-Prefix users into O(1) Set
+    await initOwners(c);
+    await initNoPrefix();
 
     // Start YouTube Live stream monitor
     startYouTubeLiveMonitor(c);
