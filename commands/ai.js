@@ -233,9 +233,45 @@ async function getAIResponse(channelId, username, message, userId) {
     });
 }
 
+// Cooldown tracking for rate-limited (key, model) pairs to avoid hammering exhausted endpoints
+const modelKeyCooldowns = new Map(); // `${apiKey}:${modelName}` -> resumeTimestamp
+
+function getGroqKeys() {
+    const raw = [
+        process.env.GROQ_API_KEYS,
+        process.env.GROQ_API_KEY,
+        process.env.GROQ_API_KEY_2,
+        process.env.GROQ_API_KEY_3,
+    ].filter(Boolean);
+
+    const keys = [];
+    for (const entry of raw) {
+        for (const part of entry.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed && !keys.includes(trimmed)) {
+                keys.push(trimmed);
+            }
+        }
+    }
+    return keys;
+}
+
+function parseGroqRetryMs(errorData) {
+    const msg = errorData?.error?.message || '';
+    const match = msg.match(/try again in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i);
+    if (match && (match[1] || match[2] || match[3])) {
+        const hours = parseFloat(match[1] || '0');
+        const mins = parseFloat(match[2] || '0');
+        const secs = parseFloat(match[3] || '0');
+        const ms = Math.round(((hours * 3600) + (mins * 60) + secs) * 1000);
+        if (ms > 0) return Math.min(ms, 30 * 60 * 1000);
+    }
+    return msg.includes('RPD') || msg.includes('TPD') ? 5 * 60 * 1000 : 15 * 1000;
+}
+
 async function fetchAIResponse(channelId, username, message, userId) {
-    const apiKey = process.env.GROQ_API_KEY;
-    if (!apiKey) return '⚠️ GROQ_API_KEY missing in environment variables!';
+    const apiKeys = getGroqKeys();
+    if (apiKeys.length === 0) return '⚠️ GROQ_API_KEY missing in environment variables!';
 
     // Maintain conversation history
     if (!channelHistory.has(channelId)) {
@@ -283,57 +319,75 @@ async function fetchAIResponse(channelId, username, message, userId) {
         const modelsToTry = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
         let res = null;
         let replyText = null;
+        const now = Date.now();
+        const invalidKeys = new Set();
 
+        outerLoop:
         for (const modelName of modelsToTry) {
-            try {
-                const payload = {
-                    model: modelName,
-                    messages: groqMessages,
-                    max_tokens: 1024,
-                    temperature: 0.9
-                };
-                if (modelName.startsWith('openai/gpt-oss')) {
-                    payload.reasoning_effort = 'low';
-                    payload.include_reasoning = false;
+            for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx++) {
+                const apiKey = apiKeys[keyIdx];
+                if (invalidKeys.has(apiKey)) continue;
+
+                const cooldownKey = `${apiKey}:${modelName}`;
+                const retryAt = modelKeyCooldowns.get(cooldownKey);
+                if (retryAt && now < retryAt) {
+                    continue;
                 }
+                modelKeyCooldowns.delete(cooldownKey);
 
-                res = await axios.post('https://api.groq.com/openai/v1/chat/completions', payload, {
-                    headers: { 
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${apiKey}`
-                    },
-                    timeout: 15000,
-                    validateStatus: () => true
-                });
-
-                console.log(`  🔍 [AI] Groq ${modelName} responded with status: ${res.status}`);
-
-                if (res.status === 200) {
-                    const candidate = res.data?.choices?.[0]?.message?.content?.trim();
-                    if (candidate) {
-                        replyText = candidate;
-                        break;
+                try {
+                    const payload = {
+                        model: modelName,
+                        messages: groqMessages,
+                        max_tokens: 1024,
+                        temperature: 0.9
+                    };
+                    if (modelName.startsWith('openai/gpt-oss')) {
+                        payload.reasoning_effort = 'low';
+                        payload.include_reasoning = false;
                     }
-                    console.warn(`  ⚠️ [AI] Groq ${modelName} returned empty content:`, JSON.stringify(res.data));
-                    continue;
-                }
-                
-                // Log the FULL error
-                console.error(`  ❌ [AI] Groq ${modelName} error:`, JSON.stringify(res.data));
 
-                if (res.status === 429) {
-                    console.warn(`  ⚠️ [AI] Rate limited on ${modelName}, trying next model...`);
+                    res = await axios.post('https://api.groq.com/openai/v1/chat/completions', payload, {
+                        headers: { 
+                            'Content-Type': 'application/json',
+                            'Authorization': `Bearer ${apiKey}`
+                        },
+                        timeout: 15000,
+                        validateStatus: () => true
+                    });
+
+                    console.log(`  🔍 [AI] Groq ${modelName} (key #${keyIdx + 1}/${apiKeys.length}) responded with status: ${res.status}`);
+
+                    if (res.status === 200) {
+                        const candidate = res.data?.choices?.[0]?.message?.content?.trim();
+                        if (candidate) {
+                            replyText = candidate;
+                            break outerLoop;
+                        }
+                        console.warn(`  ⚠️ [AI] Groq ${modelName} returned empty content:`, JSON.stringify(res.data));
+                        continue;
+                    }
+                    
+                    // Log the FULL error
+                    console.error(`  ❌ [AI] Groq ${modelName} (key #${keyIdx + 1}) error:`, JSON.stringify(res.data));
+
+                    if (res.status === 429) {
+                        const waitMs = parseGroqRetryMs(res.data);
+                        modelKeyCooldowns.set(cooldownKey, Date.now() + waitMs);
+                        console.warn(`  ⚠️ [AI] Rate limited on ${modelName} (key #${keyIdx + 1}), cooling down for ${Math.round(waitMs / 1000)}s...`);
+                        continue;
+                    }
+                    
+                    // For auth errors (401), skip remaining models for this key and try next key
+                    if (res.status === 401) {
+                        invalidKeys.add(apiKey);
+                        modelKeyCooldowns.set(cooldownKey, Date.now() + 60 * 60 * 1000);
+                        continue;
+                    }
+                } catch (reqErr) {
+                    console.error(`  ❌ [AI] Groq ${modelName} (key #${keyIdx + 1}) network error: ${reqErr.message}`);
                     continue;
                 }
-                
-                // For auth errors (401), no point trying other models with same key
-                if (res.status === 401) break;
-                
-                // For other errors, try next model
-                continue;
-            } catch (reqErr) {
-                console.error(`  ❌ [AI] Groq ${modelName} network error: ${reqErr.message}`);
-                continue;
             }
         }
 
